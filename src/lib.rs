@@ -386,6 +386,21 @@ impl State {
         }
     }
 
+    /// The attacker of a hit as `Guard::attack_entity` and the deny answer read them: `player(&snap(..))` without the
+    /// fields nothing of that path reads (rotation, health, game mode: left 0) and without the copy of the strings.
+    fn hit_player(&self, uuid: u128, name: String, op_level: u8, dimension: String, pos: [f64; 3]) -> Player {
+        Player {
+            subject: Subject { uuid, name, groups: Vec::new() },
+            op_level,
+            dimension,
+            pos,
+            yaw: 0.0,
+            pitch: 0.0,
+            game_mode: 0,
+            bypass_perm: self.bypass.contains(&uuid),
+        }
+    }
+
     fn cached(&self, uuid: u128) -> Option<Player> {
         self.by_uuid.get(&uuid).map(|p| self.player(p))
     }
@@ -446,6 +461,18 @@ fn snap(host: &dyn ServerHost, p: PlayerRef) -> Option<Snap> {
         permission: p.permission_level(host).unwrap_or(0),
         game_mode,
     })
+}
+
+/// The attacking player of a hit through the host: the reads of `snap` that the hit's checks use (level, position,
+/// name, operator level), in the same order and with the same refusals, and no more (round 11: the rotation, health and
+/// game mode reads and the copies of the name and dimension are gone). `None` where `snap` would be.
+fn hit_attacker(host: &dyn ServerHost, st: &State, p: PlayerRef) -> Option<Player> {
+    let entity = p.entity();
+    let level = p.level(host)?;
+    let dimension = level.dimension().id(host).unwrap_or_default();
+    let position = entity.position(host)?;
+    let name = p.name(host)?;
+    Some(st.hit_player(p.uuid(), name, p.permission_level(host).unwrap_or(0), dimension, position))
 }
 
 /// Every online player that `snap` can read.
@@ -3363,11 +3390,10 @@ impl Hooks for Mod {
         let Some(ap) = host.players().acting_player() else {
             return Flow::Continue;
         };
-        let Some(np) = snap(&*host, ap) else {
+        let st = lock(&self.st);
+        let Some(p) = hit_attacker(&*host, &st, ap) else {
             return Flow::Continue;
         };
-        let st = lock(&self.st);
-        let p = st.player(&np);
         let victim = if event.kind == "minecraft:player" {
             st.by_entity.get(&event.entity).map(|v| st.player(v))
         } else {
@@ -3839,6 +3865,42 @@ impl Hooks for Mod {
                 }
                 Flow::Cancel
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod hit_tests {
+    use super::*;
+
+    /// A hit's attacker leaves the rotation, health and game mode at 0 (`hit_player`): the guard's answer to a hit
+    /// does not depend on them, nor on the way the player was built (the allowed, the denied and the bypassed).
+    #[test]
+    fn a_hit_is_answered_alike_whatever_the_rotation_and_game_mode() {
+        let mut st = State::default();
+        let mut r = wg::region::Region::new("arena", wg::geom::Shape::cuboid(BlockPos::new(0, 0, 0), BlockPos::new(20, 20, 20)));
+        r.set_flag("pvp", Some(wg::flags::FlagValue::State(false)));
+        r.set_flag("damage-animals", Some(wg::flags::FlagValue::State(false)));
+        st.guard.world_mut("minecraft:overworld").put(r);
+        st.bypass.insert(7);
+        for (uuid, name, op, pos) in [
+            (1_u128, "Alice", 0_u8, [5.5, 5.0, 5.5]),
+            (7, "Opie", 4, [5.5, 5.0, 5.5]),
+            (2, "Bob", 0, [50.5, 5.0, 5.5]),
+        ] {
+            let lean = st.hit_player(uuid, name.to_owned(), op, "minecraft:overworld".to_owned(), pos);
+            assert_eq!(lean.bypass_perm, uuid == 7);
+            let full = Player { yaw: 33.0, pitch: -4.0, game_mode: 1, ..lean.clone() };
+            let victim = st.hit_player(9, "Victim".to_owned(), 0, "minecraft:overworld".to_owned(), [6.5, 5.0, 5.5]);
+            let mut denied = 0;
+            for kind in ["minecraft:player", "minecraft:cow", "minecraft:zombie", "minecraft:item_frame", "minecraft:oak_boat"] {
+                for v in [Some(&victim), None] {
+                    let a = st.guard.attack_entity(&lean, kind, [5.5, 5.0, 5.5], v);
+                    assert_eq!(a, st.guard.attack_entity(&full, kind, [5.5, 5.0, 5.5], v), "{name} on {kind}");
+                    denied += usize::from(a.is_err());
+                }
+            }
+            assert!(denied > 0 || uuid != 1, "the fixture denies something to a plain player in the arena");
         }
     }
 }

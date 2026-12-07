@@ -23,9 +23,24 @@ pub struct Domain {
     pub groups: Vec<String>,
 }
 
+/// The text of a UUID (`8-4-4-4-12`, lower case hex) as bytes on the stack: what `uuid_string` returns, without
+/// allocating (every region's member test asks for it).
+pub fn uuid_bytes(u: u128) -> [u8; 36] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [b'-'; 36];
+    let mut digit = 32;
+    for (i, slot) in out.iter_mut().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            continue;
+        }
+        digit -= 1;
+        *slot = HEX[((u >> (digit * 4)) & 0xf) as usize];
+    }
+    out
+}
+
 pub fn uuid_string(u: u128) -> String {
-    let h = format!("{u:032x}");
-    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+    uuid_bytes(u).iter().map(|b| char::from(*b)).collect()
 }
 
 pub fn parse_uuid(s: &str) -> Option<u128> {
@@ -44,8 +59,8 @@ impl Domain {
         self.players.len() + self.unique_ids.len() + self.groups.len()
     }
     pub fn contains(&self, s: &Subject) -> bool {
-        let id = uuid_string(s.uuid);
-        self.unique_ids.iter().any(|u| u.eq_ignore_ascii_case(&id))
+        let id = uuid_bytes(s.uuid);
+        self.unique_ids.iter().any(|u| u.as_bytes().eq_ignore_ascii_case(&id))
             || self.players.iter().any(|p| p.eq_ignore_ascii_case(&s.name))
             || self
                 .groups
@@ -401,5 +416,43 @@ mod tests {
         let u = 0x00000000000040008000000000000001_u128;
         assert_eq!(uuid_string(u), "00000000-0000-4000-8000-000000000001");
         assert_eq!(parse_uuid(&uuid_string(u)), Some(u));
+    }
+
+    /// The text before round 11, for the comparison.
+    fn uuid_string_formatted(u: u128) -> String {
+        let h = format!("{u:032x}");
+        format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+    }
+
+    #[test]
+    fn the_stack_uuid_text_is_the_formatted_one() {
+        let mut x = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c834_u128;
+        let mut values = vec![0, 1, u128::MAX, 1 << 127, 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef];
+        for _ in 0..2000 {
+            // xorshift: any 128 bits
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            values.push(x);
+        }
+        for u in values {
+            assert_eq!(uuid_string(u), uuid_string_formatted(u), "{u:x}");
+            assert_eq!(uuid_bytes(u).as_slice(), uuid_string_formatted(u).as_bytes());
+        }
+    }
+
+    #[test]
+    fn a_domain_finds_a_uuid_in_any_case_and_only_that_one() {
+        let u = 0xABCD_EF01_2345_6789_ABCD_EF01_2345_6789_u128;
+        let subject = |uuid| Subject { uuid, name: "nobody".into(), groups: vec![] };
+        let mut d = Domain::default();
+        assert!(!d.contains(&subject(u)));
+        d.unique_ids.push(uuid_string(u).to_ascii_uppercase());
+        assert!(d.contains(&subject(u)));
+        assert!(!d.contains(&subject(u + 1)));
+        d.unique_ids = vec![uuid_string(u)[..35].to_owned()];
+        assert!(!d.contains(&subject(u)), "a text one character short is another id");
+        d.unique_ids = vec![format!("{}0", uuid_string(u))];
+        assert!(!d.contains(&subject(u)), "a text one character long is another id");
     }
 }
