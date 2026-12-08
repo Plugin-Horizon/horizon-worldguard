@@ -463,16 +463,17 @@ fn snap(host: &dyn ServerHost, p: PlayerRef) -> Option<Snap> {
     })
 }
 
-/// The attacking player of a hit through the host: the reads of `snap` that the hit's checks use (level, position,
-/// name, operator level), in the same order and with the same refusals, and no more (round 11: the rotation, health and
-/// game mode reads and the copies of the name and dimension are gone). `None` where `snap` would be.
-fn hit_attacker(host: &dyn ServerHost, st: &State, p: PlayerRef) -> Option<Player> {
+/// What the hit's checks use of the attacking player, read through the host: the reads of `snap` for level, position,
+/// name and operator level, in the same order and with the same refusals, and no more (round 11: the rotation, health
+/// and game mode reads and the copies of the name and dimension are gone). `None` where `snap` would be. It takes no
+/// lock: the state is locked after the host was read, as `snap` was.
+fn hit_attacker_reads(host: &dyn ServerHost, p: PlayerRef) -> Option<(u128, String, u8, String, [f64; 3])> {
     let entity = p.entity();
     let level = p.level(host)?;
     let dimension = level.dimension().id(host).unwrap_or_default();
     let position = entity.position(host)?;
     let name = p.name(host)?;
-    Some(st.hit_player(p.uuid(), name, p.permission_level(host).unwrap_or(0), dimension, position))
+    Some((p.uuid(), name, p.permission_level(host).unwrap_or(0), dimension, position))
 }
 
 /// Every online player that `snap` can read.
@@ -3390,10 +3391,11 @@ impl Hooks for Mod {
         let Some(ap) = host.players().acting_player() else {
             return Flow::Continue;
         };
-        let st = lock(&self.st);
-        let Some(p) = hit_attacker(&*host, &st, ap) else {
+        let Some((uuid, name, op_level, dimension, position)) = hit_attacker_reads(&*host, ap) else {
             return Flow::Continue;
         };
+        let st = lock(&self.st);
+        let p = st.hit_player(uuid, name, op_level, dimension, position);
         let victim = if event.kind == "minecraft:player" {
             st.by_entity.get(&event.entity).map(|v| st.player(v))
         } else {
