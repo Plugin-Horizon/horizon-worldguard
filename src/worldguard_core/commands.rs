@@ -385,15 +385,11 @@ type Res = Result<(), String>;
 
 // -- checks (RegionCommandsBase) ----------------------------------------------------------------
 
-fn is_admin(guard: &Guard, ctx: &Ctx<'_>) -> bool {
-    ctx.sender.is_none_or(|p| guard.is_admin(p))
-}
-
 /// `hasPluginPermission`: a plain node `worldguard.<node>`.
 fn plugin_perm(guard: &Guard, ctx: &Ctx<'_>, node: &str, cmd: &str) -> bool {
     let Some(p) = ctx.sender else { return true };
-    guard.is_admin(p)
-        || ctx.players.has_permission(p.subject.uuid, &format!("worldguard.{node}"))
+    // The permission provider answers for operators too (the node's declared default is the operator level).
+    ctx.players.has_permission(p.subject.uuid, &format!("worldguard.{node}"))
         || guard.cfg.player_commands.iter().any(|c| c == cmd)
 }
 
@@ -402,9 +398,6 @@ fn plugin_perm(guard: &Guard, ctx: &Ctx<'_>, node: &str, cmd: &str) -> bool {
 /// the owners of a region run the listed commands on it.
 fn pattern_perm(guard: &Guard, ctx: &Ctx<'_>, w: &World, region: &Region, perm: &str, cmd: &str) -> bool {
     let Some(p) = ctx.sender else { return true };
-    if guard.is_admin(p) {
-        return true;
-    }
     let id = region.id.to_ascii_lowercase();
     let (member, owner) = Query::new(w).standing(region, &Actor::Player(&p.subject));
     let has = |node: String| ctx.players.has_permission(p.subject.uuid, &node);
@@ -653,8 +646,7 @@ fn claim(guard: &mut Guard, ctx: &mut Ctx<'_>, a: &Args, r: &mut Reply) -> Res {
     let world = guard.cfg.world_of(&p.dimension);
     check_manager(guard)?;
     let shape = selection_shape(ctx, guard, &world)?;
-    let unbounded = is_admin(guard, ctx)
-        || ctx.players.has_permission(p.subject.uuid, "worldguard.region.unlimited");
+    let unbounded = ctx.players.has_permission(p.subject.uuid, "worldguard.region.unlimited");
     let me = p.subject.clone();
     let cfg = guard.cfg.clone();
     let dim = dimension_of_world(guard, &world);
@@ -1273,7 +1265,6 @@ fn set_flag(guard: &mut Guard, ctx: &mut Ctx<'_>, a: &Args, r: &mut Reply) -> Re
     });
     let dim = dimension_of_world(guard, &world);
     let location_inside = guard.cfg.location_flags_only_inside_regions;
-    let admin = is_admin(guard, ctx);
     let mut parsed: Option<Option<FlagValue>> = None;
     if let Some(v) = &value {
         let pv = FlagValue::parse_input(def, v, here.as_ref())?;
@@ -1285,7 +1276,7 @@ fn set_flag(guard: &mut Guard, ctx: &mut Ctx<'_>, a: &Args, r: &mut Reply) -> Re
             let reg = w.get(&id).ok_or(NO_PERMISSION)?;
             if !reg.contains(BlockPos::of(loc.pos)) {
                 let may = ctx.sender.is_none_or(|_| {
-                    admin || pattern_perm(guard, ctx, w, reg, "locationoverride", "locationoverride")
+                    pattern_perm(guard, ctx, w, reg, "locationoverride", "locationoverride")
                 });
                 if may {
                     r.debug("WARNING: Flag location is outside of region.");
@@ -1500,7 +1491,6 @@ fn add_people(guard: &mut Guard, ctx: &mut Ctx<'_>, a: &Args, r: &mut Reply, own
         if let Some(p) = ctx.sender
             && staged.contains(&p.subject)
             && !ctx.players.has_permission(p.subject.uuid, "worldguard.region.unlimited")
-            && !guard.is_admin(p)
         {
             let max = guard.cfg.max_regions_for(&p.subject.groups);
             let w = guard.worlds.get(&world).ok_or(NO_PERMISSION)?;
@@ -1514,7 +1504,6 @@ fn add_people(guard: &mut Guard, ctx: &mut Ctx<'_>, a: &Args, r: &mut Reply, own
         if reg.owners.is_empty()
             && !w.ancestors(&id).iter().any(|p| !p.owners.is_empty())
             && let Some(p) = ctx.sender
-            && !guard.is_admin(p)
             // `addowner.unclaimed.<id>` is per region: the host declares it the first time it is asked.
             && !ctx
                 .players
@@ -1674,7 +1663,7 @@ fn load_save(guard: &mut Guard, ctx: &mut Ctx<'_>, a: &Args, r: &mut Reply, load
 
 fn bypass(guard: &mut Guard, ctx: &mut Ctx<'_>, a: &Args, r: &mut Reply) -> Res {
     let p = ctx.sender.ok_or("A player is expected.")?;
-    let allowed = guard.is_admin(p) || ctx.players.has_permission(p.subject.uuid, "worldguard.region.toggle-bypass");
+    let allowed = ctx.players.has_permission(p.subject.uuid, "worldguard.region.toggle-bypass");
     if !allowed {
         return Err(NO_PERMISSION.into());
     }
@@ -1810,10 +1799,26 @@ mod tests {
     use super::super::config::Config;
     use super::super::selection::Store;
 
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+
+    thread_local! {
+        /// The operator level of each test player (`player(uuid, op)`), as the host knows it.
+        static OPS: RefCell<HashMap<u128, u8>> = RefCell::new(HashMap::new());
+        /// `(uuid, node)` the permission provider answers `true` / `false` for, whatever the operator level.
+        static GRANTED: RefCell<HashSet<(u128, String)>> = RefCell::new(HashSet::new());
+        static DENIED: RefCell<HashSet<(u128, String)>> = RefCell::new(HashSet::new());
+    }
+
+    /// The permission provider: an explicit answer wins, otherwise the declared default (the operator level 2).
     struct Known;
     impl Players for Known {
-        fn has_permission(&self, _uuid: u128, _node: &str) -> bool {
-            false
+        fn has_permission(&self, uuid: u128, node: &str) -> bool {
+            let key = (uuid, node.to_owned());
+            if DENIED.with(|d| d.borrow().contains(&key)) {
+                return false;
+            }
+            GRANTED.with(|g| g.borrow().contains(&key)) || OPS.with(|o| o.borrow().get(&uuid).copied().unwrap_or(0) >= 2)
         }
         fn resolve(&self, name: &str) -> Option<(u128, String)> {
             match name.to_ascii_lowercase().as_str() {
@@ -1832,16 +1837,25 @@ mod tests {
     }
 
     fn player(uuid: u128, op: u8) -> Player {
+        OPS.with(|o| o.borrow_mut().insert(uuid, op));
         Player {
             subject: Subject { uuid, name: format!("p{uuid}"), groups: vec![] },
-            op_level: op,
             dimension: "minecraft:overworld".into(),
             pos: [5.0, 64.0, 5.0],
             yaw: 0.0,
             pitch: 0.0,
             game_mode: 0,
-            bypass_perm: false,
+            bypass_perm: op >= 2,
+            lighter_perm: op >= 2,
         }
+    }
+
+    fn grant(uuid: u128, node: &str) {
+        GRANTED.with(|g| g.borrow_mut().insert((uuid, node.to_owned())));
+    }
+
+    fn deny(uuid: u128, node: &str) {
+        DENIED.with(|d| d.borrow_mut().insert((uuid, node.to_owned())));
     }
 
     fn run_as(g: &mut Guard, sel: &mut Store, p: Option<&Player>, line: &str) -> Reply {
@@ -2002,6 +2016,48 @@ mod tests {
         assert!(r.lines[0].contains("overlaps with someone else's region"), "{:?}", r.lines);
         let r = run_as(&mut g, &mut sel, Some(&other), "addmember home alice");
         assert_eq!(r.lines[0], "&cYou don't have permission to do that.");
+    }
+
+    #[test]
+    fn an_explicit_false_from_the_provider_beats_the_operator_level() {
+        let mut g = Guard::new(Config::default());
+        let mut sel = Store::default();
+        let (u, s) = cuboid_sel(21, [0, 0, 0], [10, 100, 10]);
+        sel.0.insert(u, s);
+        let op = player(21, 4);
+        deny(21, "worldguard.region.define");
+        deny(21, "worldguard.region.toggle-bypass");
+        let r = run_as(&mut g, &mut sel, Some(&op), "define spawn");
+        assert_eq!(r.lines[0], "&cYou don't have permission to do that.", "{:?}", r.lines);
+        assert!(g.worlds.get("world").and_then(|w| w.get("spawn")).is_none());
+        let r = run_as(&mut g, &mut sel, Some(&op), "bypass off");
+        assert_eq!(r.lines[0], "&cYou don't have permission to do that.", "{:?}", r.lines);
+        // An operator the provider does not deny keeps every node.
+        let other = player(22, 4);
+        let (u, s) = cuboid_sel(22, [0, 0, 0], [10, 100, 10]);
+        sel.0.insert(u, s);
+        let r = run_as(&mut g, &mut sel, Some(&other), "define spawn");
+        assert_eq!(r.lines[0], "&dA new region has been made named 'spawn'.", "{:?}", r.lines);
+    }
+
+    #[test]
+    fn a_non_operator_holding_the_node_passes_and_pattern_nodes_follow_the_provider() {
+        let mut g = Guard::new(Config::default());
+        let mut sel = Store::default();
+        let op = player(30, 4);
+        let (u, s) = cuboid_sel(30, [0, 0, 0], [10, 100, 10]);
+        sel.0.insert(u, s);
+        run_as(&mut g, &mut sel, Some(&op), "define plot");
+        let me = player(31, 0);
+        let r = run_as(&mut g, &mut sel, Some(&me), "toggle-bypass off");
+        assert_eq!(r.lines[0], "&cYou don't have permission to do that.");
+        grant(31, "worldguard.region.toggle-bypass");
+        let r = run_as(&mut g, &mut sel, Some(&me), "toggle-bypass off");
+        assert_eq!(r.lines[0], "&dYou are no longer bypassing region protection.", "{:?}", r.lines);
+        // `worldguard.region.setpriority.plot` is a pattern node: an operator the provider denies it for is refused.
+        deny(30, "worldguard.region.setpriority.plot");
+        let r = run_as(&mut g, &mut sel, Some(&op), "setpriority plot 5");
+        assert_eq!(r.lines[0], "&cYou don't have permission to do that.", "{:?}", r.lines);
     }
 
     #[test]

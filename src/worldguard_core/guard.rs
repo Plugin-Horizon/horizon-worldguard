@@ -15,7 +15,6 @@ use std::collections::{BTreeMap, HashSet};
 #[derive(Clone, Debug)]
 pub struct Player {
     pub subject: Subject,
-    pub op_level: u8,
     pub dimension: String,
     pub pos: [f64; 3],
     pub yaw: f32,
@@ -23,6 +22,8 @@ pub struct Player {
     pub game_mode: i32,
     /// The player holds `worldguard.region.bypass.<world>` for the world they are in.
     pub bypass_perm: bool,
+    /// The player holds `worldguard.override.lighter` (flint and steel and fire charges under `ignition.block-lighter`).
+    pub lighter_perm: bool,
 }
 
 impl Player {
@@ -136,10 +137,6 @@ impl Guard {
             .or_insert_with(|| World::new(&name))
     }
 
-    pub fn is_admin(&self, p: &Player) -> bool {
-        p.op_level >= self.cfg.op_level
-    }
-
     pub fn bypasses(&self, p: &Player) -> bool {
         if !self.cfg.enable {
             return false;
@@ -147,7 +144,9 @@ impl Guard {
         if self.cfg.fake_player_build_override && is_fake_player(&p.subject.name) {
             return true;
         }
-        if !self.is_admin(p) && !p.bypass_perm {
+        // The permission provider decides, operators included (the node's declared default is the operator level):
+        // an explicit `false` for `worldguard.region.bypass.<world>` takes the bypass from an operator too.
+        if !p.bypass_perm {
             return false;
         }
         let toggled = self.bypass_toggled.contains(&p.subject.uuid);
@@ -569,10 +568,10 @@ impl Guard {
         }
         if let Some(p) = p {
             // `ignition.block-lighter`: flint and steel and fire charges need `worldguard.override.lighter`
-            // (the operators stand in for the node).
+            // (the permission provider answers; its declared default is the operator level).
             if self.rule(dimension, "ignition.block-lighter")
                 && (c.contains("flint") || c.contains("fireball"))
-                && !self.is_admin(p)
+                && !p.lighter_perm
             {
                 return Err(Denied { what: "place fire", message: String::new() });
             }
@@ -1171,13 +1170,14 @@ mod tests {
     fn player(n: u128, op: u8, pos: [f64; 3]) -> Player {
         Player {
             subject: Subject { uuid: n, name: format!("p{n}"), groups: vec![] },
-            op_level: op,
             dimension: "minecraft:overworld".into(),
             pos,
             yaw: 0.0,
             pitch: 0.0,
             game_mode: 0,
-            bypass_perm: false,
+            // What the permission provider answers for an operator (the nodes' declared default is level 2).
+            bypass_perm: op >= 2,
+            lighter_perm: op >= 2,
         }
     }
 
@@ -1240,6 +1240,28 @@ mod tests {
         assert!(!g.toggle_bypass(&op));
         assert!(g.break_block(&op, BlockPos::new(0, 63, 0)).is_err());
         assert!(g.toggle_bypass(&op));
+    }
+
+    #[test]
+    fn the_bypass_and_the_lighter_override_follow_the_provider_not_the_operator_level() {
+        // An operator the permission provider denies `worldguard.region.bypass.<world>` and `worldguard.override.lighter`.
+        let mut g = lobby_guard();
+        let mut denied = player(3, 4, [0.5, 64.0, 0.5]);
+        denied.bypass_perm = false;
+        denied.lighter_perm = false;
+        assert!(!g.bypasses(&denied));
+        assert!(g.break_block(&denied, BlockPos::new(0, 63, 0)).is_err());
+        // A non-operator the provider grants both nodes.
+        let mut granted = player(1, 0, [0.5, 64.0, 0.5]);
+        granted.bypass_perm = true;
+        granted.lighter_perm = true;
+        assert!(g.bypasses(&granted));
+        assert!(g.break_block(&granted, BlockPos::new(0, 63, 0)).is_ok());
+        let mut lit = Guard::new(Config::parse("[ignition]\nblock-lighter = true\n").unwrap());
+        lit.world_mut("minecraft:overworld");
+        let at = BlockPos::new(100, 63, 100);
+        assert!(lit.ignite(Some(&denied), "minecraft:overworld", at, "flint_and_steel").is_err());
+        assert!(lit.ignite(Some(&granted), "minecraft:overworld", at, "flint_and_steel").is_ok());
     }
 
     #[test]

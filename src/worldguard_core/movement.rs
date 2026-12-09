@@ -419,13 +419,13 @@ mod tests {
     fn pu(uuid: u128, x: f64) -> Player {
         Player {
             subject: Subject { uuid, name: "Walker".into(), groups: vec![] },
-            op_level: 0,
             dimension: "minecraft:overworld".into(),
             pos: [x, 64.0, 5.0],
             yaw: 0.0,
             pitch: 0.0,
             game_mode: 0,
             bypass_perm: false,
+            lighter_perm: false,
         }
     }
 

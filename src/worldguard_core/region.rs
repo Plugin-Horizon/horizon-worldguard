@@ -377,6 +377,16 @@ mod tests {
     use super::super::yaml;
 
     #[test]
+    fn a_group_domain_matches_a_subject_in_that_group_and_a_subject_without_groups_does_not() {
+        let mut d = Domain::default();
+        d.groups.push("staff".into());
+        let in_group = Subject { uuid: 1, name: "a".into(), groups: vec!["Staff".into()] };
+        let no_groups = Subject { uuid: 1, name: "a".into(), groups: vec![] };
+        assert!(d.contains(&in_group));
+        assert!(!d.contains(&no_groups));
+    }
+
+    #[test]
     fn reads_and_writes_entry() {
         let t = "min: {x: 1730.0, y: 0.0, z: -169.0}\nmax: {x: 1742.0, y: 255.0, z: -158.0}\nmembers:\n    players: [player_a]\n    unique-ids: [00000000-0000-4000-8000-000000000001]\nflags: {use: allow, greeting: Welcome!, pvp: allow, pvp-group: MEMBERS, weird-flag: 3}\nowners:\n    groups: [admins]\ntype: cuboid\npriority: 4\n";
         let v = yaml::parse(t).unwrap();
