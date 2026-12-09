@@ -3,6 +3,7 @@
 use super::flags::{self, FlagValue, Group};
 use super::geom::{BlockPos, Shape};
 use super::yaml::Value;
+use std::sync::Arc;
 
 pub const GLOBAL_ID: &str = "__global__";
 
@@ -11,8 +12,8 @@ pub const GLOBAL_ID: &str = "__global__";
 pub struct Subject {
     pub uuid: u128,
     pub name: String,
-    /// Permission groups (`g:<group>` members). Horizon has none yet (GAPS.md).
-    pub groups: Vec<String>,
+    /// Permission groups (`g:<group>` members). Shared with the host's cache, so a subject costs a refcount, not a copy.
+    pub groups: Arc<[String]>,
 }
 
 /// `players`, `unique-ids` and `groups` of an owner or member list.
@@ -380,8 +381,8 @@ mod tests {
     fn a_group_domain_matches_a_subject_in_that_group_and_a_subject_without_groups_does_not() {
         let mut d = Domain::default();
         d.groups.push("staff".into());
-        let in_group = Subject { uuid: 1, name: "a".into(), groups: vec!["Staff".into()] };
-        let no_groups = Subject { uuid: 1, name: "a".into(), groups: vec![] };
+        let in_group = Subject { uuid: 1, name: "a".into(), groups: Arc::from(["Staff".to_owned()]) };
+        let no_groups = Subject { uuid: 1, name: "a".into(), groups: Default::default() };
         assert!(d.contains(&in_group));
         assert!(!d.contains(&no_groups));
     }
@@ -399,7 +400,7 @@ mod tests {
         let s = Subject {
             uuid: parse_uuid("00000000-0000-4000-8000-000000000001").unwrap(),
             name: "someone".into(),
-            groups: vec![],
+            groups: Default::default(),
         };
         assert!(r.members.contains(&s));
         assert!(!r.owners.contains(&s));
@@ -454,7 +455,7 @@ mod tests {
     #[test]
     fn a_domain_finds_a_uuid_in_any_case_and_only_that_one() {
         let u = 0xABCD_EF01_2345_6789_ABCD_EF01_2345_6789_u128;
-        let subject = |uuid| Subject { uuid, name: "nobody".into(), groups: vec![] };
+        let subject = |uuid| Subject { uuid, name: "nobody".into(), groups: Default::default() };
         let mut d = Domain::default();
         assert!(!d.contains(&subject(u)));
         d.unique_ids.push(uuid_string(u).to_ascii_uppercase());

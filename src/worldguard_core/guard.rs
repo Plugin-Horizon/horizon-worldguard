@@ -1169,7 +1169,7 @@ mod tests {
 
     fn player(n: u128, op: u8, pos: [f64; 3]) -> Player {
         Player {
-            subject: Subject { uuid: n, name: format!("p{n}"), groups: vec![] },
+            subject: Subject { uuid: n, name: format!("p{n}"), groups: Default::default() },
             dimension: "minecraft:overworld".into(),
             pos,
             yaw: 0.0,

@@ -418,7 +418,7 @@ mod tests {
 
     fn pu(uuid: u128, x: f64) -> Player {
         Player {
-            subject: Subject { uuid, name: "Walker".into(), groups: vec![] },
+            subject: Subject { uuid, name: "Walker".into(), groups: Default::default() },
             dimension: "minecraft:overworld".into(),
             pos: [x, 64.0, 5.0],
             yaw: 0.0,

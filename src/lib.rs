@@ -18,7 +18,7 @@ use mod_api::{
     PlayerLoggedOutEvent, PlayerMoveEvent, PlayerRef, PlayerTeleportedEvent, RegisterCommandsEvent,
     RegisterConfigsEvent, RightClickBlockEvent, RunModCommandEvent, ServerChatEvent, ServerHost,
     ServerStoppingEvent, ServerTickEvent, ServerTickPhase, Suggestion, TabCompleteEvent, Text, TntPrimedEvent,
-    InteractionResult, NodeDefault, PermissionGatherNodesEvent, PermissionLevel, PermissionNode, PermissionValueType,
+    InteractionResult, NodeDefault, PermissionError, PermissionGatherNodesEvent, PermissionLevel, PermissionNode, PermissionValueType,
     CropGrowPreEvent, EntityChangeBlockPreEvent, EntityMobGriefingEvent, ExplosionStartEvent,
     FluidPlaceBlockEvent, FoodLevelChangedEvent, Host, LivingExperienceDropEvent, LivingHealEvent, LoopContext,
     MoistureChangeEvent, BlockFadeEvent, BlockFormEvent, BlockGrowFeatureEvent, EntityStruckByLightningEvent, Hand,
@@ -38,7 +38,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use wg::blacklist::{Blacklist, EventType};
 use wg::commands::{self, Effect, Players};
 use wg::config::{Config as WgConfig, DEFAULT_TOML};
@@ -135,7 +135,9 @@ struct State {
     lighter: HashSet<u128>,
     /// The permission groups of every online player (read once a second), for `g:<group>` region domains and the
     /// per-group region limits.
-    groups: HashMap<u128, Vec<String>>,
+    groups: HashMap<u128, Arc<[String]>>,
+    /// The shared empty list `groups_of` hands out for a player not read yet.
+    no_groups: Arc<[String]>,
     /// Players who joined and are told whether they bypass, once the permission provider has answered
     /// (`announce-bypass-status`).
     pending_announce: HashSet<u128>,
@@ -187,6 +189,7 @@ impl Default for State {
             bypass: HashSet::new(),
             lighter: HashSet::new(),
             groups: HashMap::new(),
+            no_groups: Arc::from(Vec::new()),
             pending_announce: HashSet::new(),
             notices: Vec::new(),
             blacklists: HashMap::new(),
@@ -416,8 +419,9 @@ impl State {
 
     /// The permission groups of `uuid` as of the last once-a-second pass (`g:<group>` owners and members, the per-group
     /// region limits): empty until the player was read.
-    fn groups_of(&self, uuid: u128) -> Vec<String> {
-        self.groups.get(&uuid).cloned().unwrap_or_default()
+    fn groups_of(&self, uuid: u128) -> Arc<[String]> {
+        // A refcount, not a copy: this runs for every player on every tick and for every hit.
+        self.groups.get(&uuid).cloned().unwrap_or_else(|| Arc::clone(&self.no_groups))
     }
 
     fn cached(&self, uuid: u128) -> Option<Player> {
@@ -692,17 +696,25 @@ fn perm_node(name: &str) -> PermissionNode {
     PermissionNode::new(name, PermissionValueType::Boolean)
 }
 
-/// Declares a region-scoped `worldguard.region.*` node after the server started, once per node (the host refuses a
-/// second declaration with `DuplicateNode`, which is ignored). Default: operator level, as the gather-time nodes.
-fn declare_region_node_once(host: &mut dyn ServerHost, node: &str) {
+/// Declares a region-scoped `worldguard.region.*` node after the server started, once per node. Default: operator
+/// level, as the gather-time nodes. Returns whether the node can be asked: it was declared now or before
+/// (`DuplicateNode`). A node the host refuses (a name it cannot hold, or the 4096th late node) is not usable: the host
+/// answers `false` for an undeclared node, whoever asks. A refusal is not remembered, so the next ask tries again.
+fn declare_region_node_once(host: &mut dyn ServerHost, node: &str) -> bool {
     static DECLARED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
     if !node.starts_with("worldguard.region.") {
-        return;
+        return true;
     }
     let mut seen = DECLARED.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.insert(node.to_owned()) {
-        let _ = host.permission_declare_node(&perm_node(node), &NodeDefault::Level(PermissionLevel::from_level(2)));
+    if seen.contains(node) {
+        return true;
     }
+    let declared = host.permission_declare_node(&perm_node(node), &NodeDefault::Level(PermissionLevel::from_level(2)));
+    let usable = matches!(declared, Ok(()) | Err(PermissionError::DuplicateNode));
+    if usable {
+        seen.insert(node.to_owned());
+    }
+    usable
 }
 
 impl Players for KnownPlayers<'_> {
@@ -713,9 +725,15 @@ impl Players for KnownPlayers<'_> {
     // the per-region grants of non-operators. Each such node is declared the first time it is asked
     // (`permission_declare_node`). The permission provider answers for operators too (the declared default is the operator level).
     fn has_permission(&self, uuid: u128, node: &str) -> bool {
+        self.has_permission_or(uuid, node, node)
+    }
+    // A per-region node the host refuses to declare (past its cap on late nodes) answers `false` for everyone, so the
+    // command's own node declared at start (`fallback`) answers instead: the operator level by default, an explicit
+    // answer of the permission provider on it wins.
+    fn has_permission_or(&self, uuid: u128, node: &str, fallback: &str) -> bool {
         let mut slot = self.host.borrow_mut();
         let host: &mut dyn ServerHost = &mut **slot;
-        declare_region_node_once(host, node);
+        let node = if declare_region_node_once(host, node) { node } else { fallback };
         let Some(player) = host.player(uuid) else {
             return false;
         };
@@ -876,10 +894,7 @@ impl Mod {
                 }
             }
         }
-        for n in &verdict.notify {
-            eprintln!("[worldguard] {n}");
-            notices.push(format!("&7{n}"));
-        }
+        queue_notices(notices, &verdict.notify);
         for t in &verdict.tell {
             tells.push((p.subject.uuid, format!("&c{t}")));
         }
@@ -911,10 +926,7 @@ impl Mod {
                 eprintln!("[worldguard] {l}");
             }
         }
-        for n in &verdict.notify {
-            eprintln!("[worldguard] {n}");
-            notices.push(format!("&7{n}"));
-        }
+        queue_notices(notices, &verdict.notify);
         verdict.allowed
     }
 
@@ -1572,10 +1584,11 @@ impl Mod {
     /// provider answers; the node's declared default is the operator level).
     fn notify(&self, host: &mut dyn ServerHost, line: &str) {
         eprintln!("[worldguard] {}", text::plain(line));
-        for p in online(&*host) {
-            if may(host, p.uuid, "worldguard.notify", 0) {
-                tell(host, p.uuid, line);
-            }
+        let uuids: Vec<u128> = online(&*host).iter().map(|p| p.uuid).collect();
+        let lines = [line.to_owned()];
+        let tells = notice_tells(&uuids, &lines, &mut |u| may(host, u, "worldguard.notify", 0));
+        for (uuid, line) in tells {
+            tell(host, uuid, &line);
         }
     }
 
@@ -2048,7 +2061,7 @@ impl Mod {
         let mut holders = HashSet::new();
         let (mut overrides, mut potions, mut infinite) = (HashSet::new(), HashSet::new(), HashSet::new());
         let mut lighters = HashSet::new();
-        let mut groups: HashMap<u128, Vec<String>> = HashMap::new();
+        let mut groups: HashMap<u128, Arc<[String]>> = HashMap::new();
         for (np, world) in players.iter().zip(worlds) {
             // A world outside the config's `[worlds]` has no node declared at gather time: declare it here, as an
             // undeclared node is refused (an operator's default only exists for declared nodes).
@@ -2057,7 +2070,7 @@ impl Mod {
             if np.player.permission_bool(&mut *host, &perm_node(&name)).unwrap_or(false) {
                 holders.insert(np.uuid);
             }
-            groups.insert(np.uuid, host.permission_groups(np.uuid).groups);
+            groups.insert(np.uuid, Arc::from(host.permission_groups(np.uuid).groups));
             for (name, set) in [
                 ("worldguard.god.override-regions", &mut overrides),
                 ("worldguard.override.potions", &mut potions),
@@ -2134,6 +2147,27 @@ impl Mod {
 
 /// The node's answer from the permission system: its declared default is the operator level (`permission_gather_nodes`),
 /// so the level fallback is in the answer itself. An undeclared node or an error is a denial.
+/// A blacklist verdict's `notify` lines: logged to the console and queued in `notices` for the next tick, which tells
+/// them to the holders of `worldguard.notify` only (never to a player's own tell queue).
+fn queue_notices(notices: &mut Vec<String>, lines: &[String]) {
+    for n in lines {
+        eprintln!("[worldguard] {n}");
+        notices.push(format!("&7{n}"));
+    }
+}
+
+/// Every line for every player the permission provider says holds `worldguard.notify` (`holds` asks it), in player
+/// order, then line order.
+fn notice_tells(players: &[u128], lines: &[String], holds: &mut dyn FnMut(u128) -> bool) -> Vec<(u128, String)> {
+    let mut out = Vec::new();
+    for &uuid in players {
+        if holds(uuid) {
+            out.extend(lines.iter().map(|l| (uuid, l.clone())));
+        }
+    }
+    out
+}
+
 fn may(host: &mut dyn ServerHost, uuid: u128, node: &str, _op_level: u8) -> bool {
     host.player(uuid).is_some_and(|p| p.permission_bool(&mut *host, &perm_node(node)).unwrap_or(false))
 }
@@ -2555,13 +2589,11 @@ impl Hooks for Mod {
             eprintln!("[worldguard] {}", text::plain(n));
         }
         if !ops_notes.is_empty() || !notices.is_empty() {
-            for p in &players {
-                if !may(host, p.uuid, "worldguard.notify", 0) {
-                    continue;
-                }
-                for n in ops_notes.iter().chain(&notices) {
-                    tell(host, p.uuid, n);
-                }
+            let uuids: Vec<u128> = players.iter().map(|p| p.uuid).collect();
+            let lines: Vec<String> = ops_notes.iter().chain(&notices).cloned().collect();
+            let notices_to_tell = notice_tells(&uuids, &lines, &mut |u| may(host, u, "worldguard.notify", 0));
+            for (uuid, line) in notices_to_tell {
+                tell(host, uuid, &line);
             }
         }
     }
@@ -3959,13 +3991,65 @@ mod groups_tests {
     #[test]
     fn a_player_carries_the_cached_permission_groups() {
         let mut st = State::default();
-        st.groups.insert(5, vec!["staff".to_owned()]);
+        st.groups.insert(5, Arc::from(vec!["staff".to_owned()]));
         let lean = st.hit_player(5, "Eve".to_owned(), "minecraft:overworld".to_owned(), [0.5, 5.0, 0.5]);
-        assert_eq!(lean.subject.groups, vec!["staff".to_owned()]);
+        assert_eq!(&*lean.subject.groups, ["staff".to_owned()]);
         assert!(st.hit_player(6, "Fay".to_owned(), "minecraft:overworld".to_owned(), [0.5, 5.0, 0.5]).subject.groups.is_empty());
         let mut r = wg::region::Region::new("hq", wg::geom::Shape::cuboid(BlockPos::new(0, 0, 0), BlockPos::new(9, 9, 9)));
         r.members.groups.push("Staff".to_owned());
         assert!(r.members.contains(&lean.subject));
+    }
+
+    /// A player and a hit's attacker share the cached list: the per-tick and per-hit paths bump a refcount only.
+    #[test]
+    fn the_cached_groups_are_shared_not_copied() {
+        let mut st = State::default();
+        let cached: Arc<[String]> = Arc::from(vec!["staff".to_owned()]);
+        st.groups.insert(5, Arc::clone(&cached));
+        let hit = st.hit_player(5, "Eve".to_owned(), "minecraft:overworld".to_owned(), [0.5, 5.0, 0.5]);
+        assert!(Arc::ptr_eq(&hit.subject.groups, &cached));
+        let (a, b) = (st.groups_of(7), st.groups_of(8));
+        assert!(Arc::ptr_eq(&a, &b), "players not read yet share one empty list");
+    }
+}
+
+#[cfg(test)]
+mod notify_tests {
+    use super::*;
+
+    /// A blacklist entry with `notify` puts its line into `notices`, once, and nothing into the player's `tells`.
+    #[test]
+    fn a_blacklist_notify_line_is_queued_as_a_notice_not_a_tell_per_operator() {
+        let (mut bl, errs) = Blacklist::parse("[tnt]\non-place=deny,notify\ncomment=griefing\n", false);
+        assert!(errs.is_empty(), "{errs:?}");
+        let event = wg::blacklist::Event { kind: EventType::Place, player: Some("Alex".to_owned()), target: "tnt".to_owned() };
+        let verdict = bl.check(&event, false, false, 0, &mut |_, _| false);
+        assert!(!verdict.allowed && verdict.tell.is_empty());
+        let mut st = State::default();
+        queue_notices(&mut st.notices, &verdict.notify);
+        assert_eq!(st.notices.len(), 1, "{:?}", st.notices);
+        assert!(st.notices[0].starts_with("&7WG: Alex"), "{:?}", st.notices);
+        assert!(st.tells.is_empty());
+    }
+
+    /// Only the players the permission provider grants `worldguard.notify` get the lines, an operator it denies does
+    /// not, and a non-operator it grants does.
+    #[test]
+    fn notice_lines_go_to_the_holders_of_the_node_only() {
+        let (op_denied, non_op_granted, op_default) = (1u128, 2u128, 3u128);
+        let lines = vec!["&7a".to_owned(), "&7b".to_owned()];
+        let mut asked = Vec::new();
+        let out = notice_tells(&[op_denied, non_op_granted, op_default], &lines, &mut |u| {
+            asked.push(u);
+            u != op_denied
+        });
+        assert_eq!(asked, vec![1, 2, 3]);
+        assert_eq!(
+            out,
+            vec![(2, "&7a".to_owned()), (2, "&7b".to_owned()), (3, "&7a".to_owned()), (3, "&7b".to_owned())]
+        );
+        assert!(notice_tells(&[1, 2], &lines, &mut |_| false).is_empty());
+        assert!(notice_tells(&[1, 2], &[], &mut |_| true).is_empty());
     }
 }
 
