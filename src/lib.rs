@@ -18,7 +18,7 @@ use mod_api::{
     PlayerLoggedOutEvent, PlayerMoveEvent, PlayerRef, PlayerTeleportedEvent, RegisterCommandsEvent,
     RegisterConfigsEvent, RightClickBlockEvent, RunModCommandEvent, ServerChatEvent, ServerHost,
     ServerStoppingEvent, ServerTickEvent, ServerTickPhase, Suggestion, TabCompleteEvent, Text, TntPrimedEvent,
-    InteractionResult, NodeDefault, PermissionGatherNodesEvent, PermissionLevel, PermissionNode, PermissionValueType,
+    InteractionResult, NodeDefault, PermissionError, PermissionGatherNodesEvent, PermissionLevel, PermissionNode, PermissionValueType,
     CropGrowPreEvent, EntityChangeBlockPreEvent, EntityMobGriefingEvent, ExplosionStartEvent,
     FluidPlaceBlockEvent, FoodLevelChangedEvent, Host, LivingExperienceDropEvent, LivingHealEvent, LoopContext,
     MoistureChangeEvent, BlockFadeEvent, BlockFormEvent, BlockGrowFeatureEvent, EntityStruckByLightningEvent, Hand,
@@ -38,7 +38,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use wg::blacklist::{Blacklist, EventType};
 use wg::commands::{self, Effect, Players};
 use wg::config::{Config as WgConfig, DEFAULT_TOML};
@@ -80,7 +80,6 @@ struct Snap {
     yaw: f32,
     pitch: f32,
     health: f32,
-    permission: u8,
     game_mode: i32,
 }
 
@@ -132,6 +131,18 @@ struct State {
     vitals: Vitals,
     /// Players who hold `worldguard.region.bypass.<world>` for the world they are in (read once a second).
     bypass: HashSet<u128>,
+    /// Players who hold `worldguard.override.lighter` (read once a second).
+    lighter: HashSet<u128>,
+    /// The permission groups of every online player (read once a second), for `g:<group>` region domains and the
+    /// per-group region limits.
+    groups: HashMap<u128, Arc<[String]>>,
+    /// The shared empty list `groups_of` hands out for a player not read yet.
+    no_groups: Arc<[String]>,
+    /// Players who joined and are told whether they bypass, once the permission provider has answered
+    /// (`announce-bypass-status`).
+    pending_announce: HashSet<u128>,
+    /// Blacklist `notify` lines for the holders of `worldguard.notify`, resolved at the next tick.
+    notices: Vec<String>,
     /// `worlds/<world>/blacklist.txt`, by world folder name.
     blacklists: HashMap<String, Blacklist>,
     /// The weather last allowed per dimension (raining, thundering).
@@ -176,6 +187,11 @@ impl Default for State {
             profile: None,
             vitals: Vitals::default(),
             bypass: HashSet::new(),
+            lighter: HashSet::new(),
+            groups: HashMap::new(),
+            no_groups: Arc::from(Vec::new()),
+            pending_announce: HashSet::new(),
+            notices: Vec::new(),
             blacklists: HashMap::new(),
             weather: HashMap::new(),
             trail: HashMap::new(),
@@ -374,16 +390,38 @@ impl State {
             subject: Subject {
                 uuid: p.uuid,
                 name: p.name.clone(),
-                groups: Vec::new(),
+                groups: self.groups_of(p.uuid),
             },
-            op_level: p.permission,
             dimension: p.dimension.clone(),
             pos: p.position,
             yaw: p.yaw,
             pitch: p.pitch,
             game_mode: p.game_mode,
             bypass_perm: self.bypass.contains(&p.uuid),
+            lighter_perm: self.lighter.contains(&p.uuid),
         }
+    }
+
+    /// The attacker of a hit as `Guard::attack_entity` and the deny answer read them: `player(&snap(..))` without the
+    /// fields nothing of that path reads (rotation, health, game mode: left 0) and without the copy of the strings.
+    fn hit_player(&self, uuid: u128, name: String, dimension: String, pos: [f64; 3]) -> Player {
+        Player {
+            subject: Subject { uuid, name, groups: self.groups_of(uuid) },
+            dimension,
+            pos,
+            yaw: 0.0,
+            pitch: 0.0,
+            game_mode: 0,
+            bypass_perm: self.bypass.contains(&uuid),
+            lighter_perm: self.lighter.contains(&uuid),
+        }
+    }
+
+    /// The permission groups of `uuid` as of the last once-a-second pass (`g:<group>` owners and members, the per-group
+    /// region limits): empty until the player was read.
+    fn groups_of(&self, uuid: u128) -> Arc<[String]> {
+        // A refcount, not a copy: this runs for every player on every tick and for every hit.
+        self.groups.get(&uuid).cloned().unwrap_or_else(|| Arc::clone(&self.no_groups))
     }
 
     fn cached(&self, uuid: u128) -> Option<Player> {
@@ -443,9 +481,21 @@ fn snap(host: &dyn ServerHost, p: PlayerRef) -> Option<Snap> {
         yaw,
         pitch,
         health,
-        permission: p.permission_level(host).unwrap_or(0),
         game_mode,
     })
+}
+
+/// What the hit's checks use of the attacking player, read through the host: the reads of `snap` for level, position,
+/// name, in the same order and with the same refusals, and no more (round 11: the rotation, health
+/// and game mode reads and the copies of the name and dimension are gone). `None` where `snap` would be. It takes no
+/// lock: the state is locked after the host was read, as `snap` was.
+fn hit_attacker_reads(host: &dyn ServerHost, p: PlayerRef) -> Option<(u128, String, String, [f64; 3])> {
+    let entity = p.entity();
+    let level = p.level(host)?;
+    let dimension = level.dimension().id(host).unwrap_or_default();
+    let position = entity.position(host)?;
+    let name = p.name(host)?;
+    Some((p.uuid(), name, dimension, position))
 }
 
 /// Every online player that `snap` can read.
@@ -646,17 +696,25 @@ fn perm_node(name: &str) -> PermissionNode {
     PermissionNode::new(name, PermissionValueType::Boolean)
 }
 
-/// Declares a region-scoped `worldguard.region.*` node after the server started, once per node (the host refuses a
-/// second declaration with `DuplicateNode`, which is ignored). Default: operator level, as the gather-time nodes.
-fn declare_region_node_once(host: &mut dyn ServerHost, node: &str) {
+/// Declares a region-scoped `worldguard.region.*` node after the server started, once per node. Default: operator
+/// level, as the gather-time nodes. Returns whether the node can be asked: it was declared now or before
+/// (`DuplicateNode`). A node the host refuses (a name it cannot hold, or the 4096th late node) is not usable: the host
+/// answers `false` for an undeclared node, whoever asks. A refusal is not remembered, so the next ask tries again.
+fn declare_region_node_once(host: &mut dyn ServerHost, node: &str) -> bool {
     static DECLARED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
     if !node.starts_with("worldguard.region.") {
-        return;
+        return true;
     }
     let mut seen = DECLARED.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.insert(node.to_owned()) {
-        let _ = host.permission_declare_node(&perm_node(node), &NodeDefault::Level(PermissionLevel::from_level(2)));
+    if seen.contains(node) {
+        return true;
     }
+    let declared = host.permission_declare_node(&perm_node(node), &NodeDefault::Level(PermissionLevel::from_level(2)));
+    let usable = matches!(declared, Ok(()) | Err(PermissionError::DuplicateNode));
+    if usable {
+        seen.insert(node.to_owned());
+    }
+    usable
 }
 
 impl Players for KnownPlayers<'_> {
@@ -665,11 +723,17 @@ impl Players for KnownPlayers<'_> {
     // `worldguard.region.<perm>.<id>` (and `.own.`/`.member.`, `addowner.unclaimed.<id>`) depend on the region id, so
     // they cannot be declared at gather time, so they are declared late.
     // the per-region grants of non-operators. Each such node is declared the first time it is asked
-    // (`permission_declare_node`). Operators still pass through `guard.is_admin` before these.
+    // (`permission_declare_node`). The permission provider answers for operators too (the declared default is the operator level).
     fn has_permission(&self, uuid: u128, node: &str) -> bool {
+        self.has_permission_or(uuid, node, node)
+    }
+    // A per-region node the host refuses to declare (past its cap on late nodes) answers `false` for everyone, so the
+    // command's own node declared at start (`fallback`) answers instead: the operator level by default, an explicit
+    // answer of the permission provider on it wins.
+    fn has_permission_or(&self, uuid: u128, node: &str, fallback: &str) -> bool {
         let mut slot = self.host.borrow_mut();
         let host: &mut dyn ServerHost = &mut **slot;
-        declare_region_node_once(host, node);
+        let node = if declare_region_node_once(host, node) { node } else { fallback };
         let Some(player) = host.player(uuid) else {
             return false;
         };
@@ -783,7 +847,7 @@ impl Mod {
         let world = st.guard.cfg.world_of(&p.dimension);
         let data_dir = st.data_dir.clone();
         let now_ms = st.ticks * 1000 / TPS;
-        let State { blacklists, guard, by_uuid, tells, commands, .. } = &mut *st;
+        let State { blacklists, guard, tells, commands, notices, .. } = &mut *st;
         let Some(bl) = blacklists.get_mut(&world) else {
             return true;
         };
@@ -830,12 +894,7 @@ impl Mod {
                 }
             }
         }
-        for n in &verdict.notify {
-            eprintln!("[worldguard] {n}");
-            for s in by_uuid.values().filter(|s| s.permission >= guard.cfg.op_level) {
-                tells.push((s.uuid, format!("&7{n}")));
-            }
-        }
+        queue_notices(notices, &verdict.notify);
         for t in &verdict.tell {
             tells.push((p.subject.uuid, format!("&c{t}")));
         }
@@ -853,7 +912,7 @@ impl Mod {
         let mut st = lock(&self.st);
         let world = st.guard.cfg.world_of(dimension);
         let now_ms = st.ticks * 1000 / TPS;
-        let State { blacklists, guard, by_uuid, tells, .. } = &mut *st;
+        let State { blacklists, guard, notices, .. } = &mut *st;
         let Some(bl) = blacklists.get_mut(&world) else {
             return true;
         };
@@ -867,12 +926,7 @@ impl Mod {
                 eprintln!("[worldguard] {l}");
             }
         }
-        for n in &verdict.notify {
-            eprintln!("[worldguard] {n}");
-            for s in by_uuid.values().filter(|s| s.permission >= guard.cfg.op_level) {
-                tells.push((s.uuid, format!("&7{n}")));
-            }
-        }
+        queue_notices(notices, &verdict.notify);
         verdict.allowed
     }
 
@@ -1526,12 +1580,15 @@ impl Mod {
         out
     }
 
-    /// `broadcastNotification`: the console log and the operators online.
+    /// `broadcastNotification`: the console log and everyone online who holds `worldguard.notify` (the permission
+    /// provider answers; the node's declared default is the operator level).
     fn notify(&self, host: &mut dyn ServerHost, line: &str) {
         eprintln!("[worldguard] {}", text::plain(line));
-        let op_level = lock(&self.st).guard.cfg.op_level;
-        for p in online(&*host).iter().filter(|p| p.permission >= op_level) {
-            tell(host, p.uuid, line);
+        let uuids: Vec<u128> = online(&*host).iter().map(|p| p.uuid).collect();
+        let lines = [line.to_owned()];
+        let tells = notice_tells(&uuids, &lines, &mut |u| may(host, u, "worldguard.notify", 0));
+        for (uuid, line) in tells {
+            tell(host, uuid, &line);
         }
     }
 
@@ -1875,7 +1932,7 @@ mod tree_tests {
     #[test]
     fn locate_replaces_the_vanilla_command() {
         assert_eq!(super::OVERRIDDEN_ROOTS, ["locate"]);
-        assert!(super::root_commands().iter().any(|c| c.usage().starts_with("locate")));
+        assert!(super::root_commands().iter().any(|c| c.usage.starts_with("locate")));
     }
 
     use super::*;
@@ -2003,15 +2060,22 @@ impl Mod {
         };
         let mut holders = HashSet::new();
         let (mut overrides, mut potions, mut infinite) = (HashSet::new(), HashSet::new(), HashSet::new());
+        let mut lighters = HashSet::new();
+        let mut groups: HashMap<u128, Arc<[String]>> = HashMap::new();
         for (np, world) in players.iter().zip(worlds) {
-            let node = perm_node(&format!("worldguard.region.bypass.{world}"));
-            if np.player.permission_bool(&mut *host, &node).unwrap_or(false) {
+            // A world outside the config's `[worlds]` has no node declared at gather time: declare it here, as an
+            // undeclared node is refused (an operator's default only exists for declared nodes).
+            let name = format!("worldguard.region.bypass.{world}");
+            declare_region_node_once(&mut *host, &name);
+            if np.player.permission_bool(&mut *host, &perm_node(&name)).unwrap_or(false) {
                 holders.insert(np.uuid);
             }
+            groups.insert(np.uuid, Arc::from(host.permission_groups(np.uuid).groups));
             for (name, set) in [
                 ("worldguard.god.override-regions", &mut overrides),
                 ("worldguard.override.potions", &mut potions),
                 ("worldguard.override.infinite-stack", &mut infinite),
+                ("worldguard.override.lighter", &mut lighters),
             ] {
                 if np.player.permission_bool(&mut *host, &perm_node(name)).unwrap_or(false) {
                     set.insert(np.uuid);
@@ -2044,6 +2108,16 @@ impl Mod {
         }
         let mut st = lock(&self.st);
         st.bypass = holders;
+        st.lighter = lighters;
+        st.groups = groups;
+        // The players who may bypass are told whether they do now (`PlayerModesListener`'s join announcement).
+        let announce: Vec<(u128, bool)> = players
+            .iter()
+            .filter(|np| st.pending_announce.contains(&np.uuid) && st.bypass.contains(&np.uuid))
+            .map(|np| (np.uuid, st.guard.bypasses(&st.player(np))))
+            .collect();
+        // A player who is online and not a holder has been answered: only those the host cannot read yet wait.
+        st.pending_announce.retain(|u| !players.iter().any(|np| np.uuid == *u));
         st.god_override = overrides;
         st.potion_override = potions;
         st.infinite_override = infinite;
@@ -2056,11 +2130,44 @@ impl Mod {
             st.amphibious.insert(uuid);
             eprintln!("[worldguard] Enabled water breathing mode for {name} (player is in group 'wg-amphibious')");
         }
+        drop(st);
+        for (uuid, on) in announce {
+            tell(
+                host,
+                uuid,
+                if on {
+                    "&5You are bypassing region protection. You can toggle this with /rg bypass"
+                } else {
+                    "&5You are not bypassing region protection. You can toggle this with /rg bypass"
+                },
+            );
+        }
     }
 }
 
 /// The node's answer from the permission system: its declared default is the operator level (`permission_gather_nodes`),
 /// so the level fallback is in the answer itself. An undeclared node or an error is a denial.
+/// A blacklist verdict's `notify` lines: logged to the console and queued in `notices` for the next tick, which tells
+/// them to the holders of `worldguard.notify` only (never to a player's own tell queue).
+fn queue_notices(notices: &mut Vec<String>, lines: &[String]) {
+    for n in lines {
+        eprintln!("[worldguard] {n}");
+        notices.push(format!("&7{n}"));
+    }
+}
+
+/// Every line for every player the permission provider says holds `worldguard.notify` (`holds` asks it), in player
+/// order, then line order.
+fn notice_tells(players: &[u128], lines: &[String], holds: &mut dyn FnMut(u128) -> bool) -> Vec<(u128, String)> {
+    let mut out = Vec::new();
+    for &uuid in players {
+        if holds(uuid) {
+            out.extend(lines.iter().map(|l| (uuid, l.clone())));
+        }
+    }
+    out
+}
+
 fn may(host: &mut dyn ServerHost, uuid: u128, node: &str, _op_level: u8) -> bool {
     host.player(uuid).is_some_and(|p| p.permission_bool(&mut *host, &perm_node(node)).unwrap_or(false))
 }
@@ -2082,6 +2189,7 @@ impl Hooks for Mod {
             "region.save",
             "region.unlimited",
             "region.toggle-bypass",
+            "region.wand",
             "flushstates",
             "running",
             "report",
@@ -2250,6 +2358,7 @@ impl Hooks for Mod {
         let teleported = std::mem::take(&mut st.teleported);
         let online_count = players.len();
         let mut tells: Vec<(u128, String)> = std::mem::take(&mut st.tells);
+        let notices: Vec<String> = std::mem::take(&mut st.notices);
         for (who, line) in std::mem::take(&mut *PASTED.lock().unwrap_or_else(|e| e.into_inner())) {
             match who {
                 Some(u) => tells.push((u, line)),
@@ -2393,7 +2502,6 @@ impl Hooks for Mod {
                         .any(|w| w.all().any(|r| !r.owners.players.is_empty() || !r.members.players.is_empty()))
             };
         let cmds = std::mem::take(&mut st.commands);
-        let op_level = st.guard.cfg.op_level;
         if st.save_at.is_some_and(|t| st.ticks >= t) {
             st.save_at = None;
             st.save_dirty();
@@ -2474,14 +2582,18 @@ impl Hooks for Mod {
                 let _ = p.action_bar(host, line(&text));
             }
         }
-        if !ops_notes.is_empty() {
-            for n in &ops_notes {
-                eprintln!("[worldguard] {}", text::plain(n));
-            }
-            for p in players.iter().filter(|p| p.permission >= op_level) {
-                for n in &ops_notes {
-                    tell(host, p.uuid, n);
-                }
+        // Movement notes and blacklist `notify` lines go to the holders of `worldguard.notify` (the permission provider
+        // answers; the node's declared default is the operator level). The notes are logged here, the blacklist's
+        // lines were logged where they were made.
+        for n in &ops_notes {
+            eprintln!("[worldguard] {}", text::plain(n));
+        }
+        if !ops_notes.is_empty() || !notices.is_empty() {
+            let uuids: Vec<u128> = players.iter().map(|p| p.uuid).collect();
+            let lines: Vec<String> = ops_notes.iter().chain(&notices).cloned().collect();
+            let notices_to_tell = notice_tells(&uuids, &lines, &mut |u| may(host, u, "worldguard.notify", 0));
+            for (uuid, line) in notices_to_tell {
+                tell(host, uuid, &line);
             }
         }
     }
@@ -2495,23 +2607,10 @@ impl Hooks for Mod {
         // `PlayerModesListener`: auto-god and amphibious mode, decided once a second from now on (the permission
         // provider may not know the player yet).
         st.pending_auto.insert(event.player);
-        if st.guard.cfg.announce_bypass_status
-            && let Some(np) = host.player(event.player).and_then(|p| snap(&*host, p))
-        {
-            let p = st.player(&np);
-            if st.guard.is_admin(&p) {
-                let on = st.guard.bypasses(&p);
-                drop(st);
-                tell(
-                    host,
-                    event.player,
-                    if on {
-                        "&5You are bypassing region protection. You can toggle this with /rg bypass"
-                    } else {
-                        "&5You are not bypassing region protection. You can toggle this with /rg bypass"
-                    },
-                );
-            }
+        // `announce-bypass-status`: told to the players who may bypass, once the permission provider has answered
+        // (the once-a-second pass, `refresh_bypass`).
+        if st.guard.cfg.announce_bypass_status {
+            st.pending_announce.insert(event.player);
         }
     }
 
@@ -2522,6 +2621,8 @@ impl Hooks for Mod {
         let st = &mut *st;
         for set in [
             &mut st.pending_auto,
+            &mut st.pending_announce,
+            &mut st.lighter,
             &mut st.god_override,
             &mut st.amphibious,
             &mut st.pumpkin,
@@ -2601,10 +2702,12 @@ impl Hooks for Mod {
             .stack
             .map(|s| s.item().id(&*host).to_string())
             .unwrap_or_default();
+        // The region wand: whoever holds `worldguard.region.wand` sees what is here (asked before the state is locked).
+        let holds_wand = lock(&self.st).guard.cfg.wand == item;
+        let wand = holds_wand && may(host, np.uuid, "worldguard.region.wand", 0);
         let st = lock(&self.st);
         let p = st.player(&np);
-        // The region wand: operators see what is here.
-        if item == st.guard.cfg.wand && st.guard.is_admin(&p) {
+        if wand {
             let ids = st
                 .guard
                 .world(&p.dimension)
@@ -3363,11 +3466,11 @@ impl Hooks for Mod {
         let Some(ap) = host.players().acting_player() else {
             return Flow::Continue;
         };
-        let Some(np) = snap(&*host, ap) else {
+        let Some((uuid, name, dimension, position)) = hit_attacker_reads(&*host, ap) else {
             return Flow::Continue;
         };
         let st = lock(&self.st);
-        let p = st.player(&np);
+        let p = st.hit_player(uuid, name, dimension, position);
         let victim = if event.kind == "minecraft:player" {
             st.by_entity.get(&event.entity).map(|v| st.player(v))
         } else {
@@ -3840,6 +3943,113 @@ impl Hooks for Mod {
                 Flow::Cancel
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod hit_tests {
+    use super::*;
+
+    /// A hit's attacker leaves the rotation, health and game mode at 0 (`hit_player`): the guard's answer to a hit
+    /// does not depend on them, nor on the way the player was built (the allowed, the denied and the bypassed).
+    #[test]
+    fn a_hit_is_answered_alike_whatever_the_rotation_and_game_mode() {
+        let mut st = State::default();
+        let mut r = wg::region::Region::new("arena", wg::geom::Shape::cuboid(BlockPos::new(0, 0, 0), BlockPos::new(20, 20, 20)));
+        r.set_flag("pvp", Some(wg::flags::FlagValue::State(false)));
+        r.set_flag("damage-animals", Some(wg::flags::FlagValue::State(false)));
+        st.guard.world_mut("minecraft:overworld").put(r);
+        st.bypass.insert(7);
+        for (uuid, name, pos) in [
+            (1_u128, "Alice", [5.5, 5.0, 5.5]),
+            (7, "Opie", [5.5, 5.0, 5.5]),
+            (2, "Bob", [50.5, 5.0, 5.5]),
+        ] {
+            let lean = st.hit_player(uuid, name.to_owned(), "minecraft:overworld".to_owned(), pos);
+            assert_eq!(lean.bypass_perm, uuid == 7);
+            let full = Player { yaw: 33.0, pitch: -4.0, game_mode: 1, ..lean.clone() };
+            let victim = st.hit_player(9, "Victim".to_owned(), "minecraft:overworld".to_owned(), [6.5, 5.0, 5.5]);
+            let mut denied = 0;
+            for kind in ["minecraft:player", "minecraft:cow", "minecraft:zombie", "minecraft:item_frame", "minecraft:oak_boat"] {
+                for v in [Some(&victim), None] {
+                    let a = st.guard.attack_entity(&lean, kind, [5.5, 5.0, 5.5], v);
+                    assert_eq!(a, st.guard.attack_entity(&full, kind, [5.5, 5.0, 5.5], v), "{name} on {kind}");
+                    denied += usize::from(a.is_err());
+                }
+            }
+            assert!(denied > 0 || uuid != 1, "the fixture denies something to a plain player in the arena");
+        }
+    }
+}
+
+#[cfg(test)]
+mod groups_tests {
+    use super::*;
+
+    /// `g:<group>` owners and members, and the per-group region limits, read `Subject.groups`: both the full player
+    /// and a hit's attacker carry the groups cached by the once-a-second pass.
+    #[test]
+    fn a_player_carries_the_cached_permission_groups() {
+        let mut st = State::default();
+        st.groups.insert(5, Arc::from(vec!["staff".to_owned()]));
+        let lean = st.hit_player(5, "Eve".to_owned(), "minecraft:overworld".to_owned(), [0.5, 5.0, 0.5]);
+        assert_eq!(&*lean.subject.groups, ["staff".to_owned()]);
+        assert!(st.hit_player(6, "Fay".to_owned(), "minecraft:overworld".to_owned(), [0.5, 5.0, 0.5]).subject.groups.is_empty());
+        let mut r = wg::region::Region::new("hq", wg::geom::Shape::cuboid(BlockPos::new(0, 0, 0), BlockPos::new(9, 9, 9)));
+        r.members.groups.push("Staff".to_owned());
+        assert!(r.members.contains(&lean.subject));
+    }
+
+    /// A player and a hit's attacker share the cached list: the per-tick and per-hit paths bump a refcount only.
+    #[test]
+    fn the_cached_groups_are_shared_not_copied() {
+        let mut st = State::default();
+        let cached: Arc<[String]> = Arc::from(vec!["staff".to_owned()]);
+        st.groups.insert(5, Arc::clone(&cached));
+        let hit = st.hit_player(5, "Eve".to_owned(), "minecraft:overworld".to_owned(), [0.5, 5.0, 0.5]);
+        assert!(Arc::ptr_eq(&hit.subject.groups, &cached));
+        let (a, b) = (st.groups_of(7), st.groups_of(8));
+        assert!(Arc::ptr_eq(&a, &b), "players not read yet share one empty list");
+    }
+}
+
+#[cfg(test)]
+mod notify_tests {
+    use super::*;
+
+    /// A blacklist entry with `notify` puts its line into `notices`, once, and nothing into the player's `tells`.
+    #[test]
+    fn a_blacklist_notify_line_is_queued_as_a_notice_not_a_tell_per_operator() {
+        let (mut bl, errs) = Blacklist::parse("[tnt]\non-place=deny,notify\ncomment=griefing\n", false);
+        assert!(errs.is_empty(), "{errs:?}");
+        let event = wg::blacklist::Event { kind: EventType::Place, player: Some("Alex".to_owned()), target: "tnt".to_owned() };
+        let verdict = bl.check(&event, false, false, 0, &mut |_, _| false);
+        assert!(!verdict.allowed && verdict.tell.is_empty());
+        let mut st = State::default();
+        queue_notices(&mut st.notices, &verdict.notify);
+        assert_eq!(st.notices.len(), 1, "{:?}", st.notices);
+        assert!(st.notices[0].starts_with("&7WG: Alex"), "{:?}", st.notices);
+        assert!(st.tells.is_empty());
+    }
+
+    /// Only the players the permission provider grants `worldguard.notify` get the lines, an operator it denies does
+    /// not, and a non-operator it grants does.
+    #[test]
+    fn notice_lines_go_to_the_holders_of_the_node_only() {
+        let (op_denied, non_op_granted, op_default) = (1u128, 2u128, 3u128);
+        let lines = vec!["&7a".to_owned(), "&7b".to_owned()];
+        let mut asked = Vec::new();
+        let out = notice_tells(&[op_denied, non_op_granted, op_default], &lines, &mut |u| {
+            asked.push(u);
+            u != op_denied
+        });
+        assert_eq!(asked, vec![1, 2, 3]);
+        assert_eq!(
+            out,
+            vec![(2, "&7a".to_owned()), (2, "&7b".to_owned()), (3, "&7a".to_owned()), (3, "&7b".to_owned())]
+        );
+        assert!(notice_tells(&[1, 2], &lines, &mut |_| false).is_empty());
+        assert!(notice_tells(&[1, 2], &[], &mut |_| true).is_empty());
     }
 }
 

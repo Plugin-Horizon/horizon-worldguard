@@ -386,7 +386,7 @@ mod tests {
         Subject {
             uuid: n,
             name: name.into(),
-            groups: vec![],
+            groups: Default::default(),
         }
     }
 

@@ -111,14 +111,14 @@ mod tests {
 
     fn player(game_mode: i32) -> Player {
         Player {
-            subject: Subject { uuid: 7, name: "p7".into(), groups: vec![] },
-            op_level: 0,
+            subject: Subject { uuid: 7, name: "p7".into(), groups: Default::default() },
             dimension: "minecraft:overworld".into(),
             pos: [5.5, 5.0, 5.5],
             yaw: 0.0,
             pitch: 0.0,
             game_mode,
             bypass_perm: false,
+            lighter_perm: false,
         }
     }
 

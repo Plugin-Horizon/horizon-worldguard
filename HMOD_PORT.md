@@ -1,6 +1,11 @@
 # hmod port: worldguard
 Parity: 72% now / 72% with our PRs (323/450 items; with the late-node PR, region-scoped nodes count as done: 324/450; method: commands, permission nodes, config keys, flags and listed features of WorldGuard 7.0.22 counted against the original, items blocked by a missing engine API count as not done; round 3 said 71%, its count was about 321/450)
 
+Round 11 (lag map, speed only, same answers)
+- `attack_entity` (0.62 ms/tick with 3000 bots): the attacker is read with the host calls the hit's checks use (level, position, name, operator level; no rotation, health or game mode read, no copy of the strings), and `Domain::contains` compares the UUID text on the stack (`uuid_bytes`) instead of formatting it twice per region member test. Tests: `the_stack_uuid_text_is_the_formatted_one`, `a_domain_finds_a_uuid_in_any_case_and_only_that_one`, `a_hit_is_answered_alike_whatever_the_rotation_and_game_mode`.
+- Not done: a verdict cache per region revision. The guard is changed from many places (commands, reloads, hooks), so a revision counter cannot be kept exact with a small change; the cache would risk a stale answer after a flag edit.
+- Test note: `cargo test` here needs the `worldedit` alias (the launcher adds it) and an SDK whose `Command::usage` is a field; the tests were run in a scratch crate with the alias, with that one line adapted.
+
 Round 1
 - Fixed: `entity_interact` takes `HostSide` and returns `Option<InteractionResult>`; a denial is `InteractionResult::Fail` (src/lib.rs).
 - Fixed: `item_toss` event type has no lifetime parameter (`ItemTossEvent`) (src/lib.rs).
