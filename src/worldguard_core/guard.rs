@@ -525,7 +525,7 @@ impl Guard {
             && let Some(flag) = blast.flag()
         {
             let before = blocks.len();
-            blocks.retain(|b| q.allows(BlockPos::from(*b), flag, &Actor::Nobody));
+            retain_by_regions(w, blocks, |p| q.allows(p, flag, &Actor::Nobody));
             let failed = blocks.len() != before;
             // Wither, fireballs and unknown sources drop the whole blast on one failure; the
             // others do when `explosion-flags-block-entity-damage` is on.
@@ -537,7 +537,7 @@ impl Guard {
             }
         }
         let specific: &[&str] = if blast == Blast::Tnt { &["block-break", "tnt"] } else { &["block-break"] };
-        blocks.retain(|b| q.can_build(BlockPos::from(*b), &source, specific).allowed());
+        retain_by_regions(w, blocks, |p| q.can_build(p, &source, specific).allowed());
     }
 
     /// TNT about to be primed (by a player's click when `p` is set).
@@ -1538,4 +1538,22 @@ mod tests {
 /// Names like `[bot]`: the rule of `fake-player-build-override`.
 fn is_fake_player(name: &str) -> bool {
     name.len() > 2 && name.starts_with('[') && name.ends_with(']')
+}
+
+/// `blocks.retain(test)`, with `test` asked once per set of regions a block stands in: a `Query` reads a
+/// block's position only through the regions at it (`Query::applicable`), so blocks in the same regions get
+/// the same answer. A blast of thousands of blocks outside every region asks once.
+fn retain_by_regions(w: &World, blocks: &mut Vec<[i32; 3]>, mut test: impl FnMut(BlockPos) -> bool) {
+    let mut memo: Vec<(Vec<&str>, bool)> = Vec::new();
+    blocks.retain(|b| {
+        let p = BlockPos::from(*b);
+        let mut key: Vec<&str> = w.at(p).into_iter().map(|r| r.id.as_str()).collect();
+        key.sort_unstable();
+        if let Some((_, answer)) = memo.iter().find(|(k, _)| *k == key) {
+            return *answer;
+        }
+        let answer = test(p);
+        memo.push((key, answer));
+        answer
+    });
 }
