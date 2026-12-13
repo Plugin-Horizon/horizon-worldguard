@@ -102,8 +102,11 @@ struct State {
     commands: Vec<String>,
     /// Messages to players for the next tick (from hooks that cannot write one now).
     tells: Vec<(u128, String)>,
-    /// Entities that explode: id -> (kind, dimension).
+    /// Entities that explode: id -> (kind, dimension). Primed TNT is kept apart in `primed_tnt`.
     explosives: HashMap<u32, (String, String)>,
+    /// Primed TNT, which can number in the tens of thousands: id -> (kind, dimension). A blast looks only at
+    /// the ones near it (`level.entities_in`), not at every one in the world.
+    primed_tnt: HashMap<u32, (String, String)>,
     /// Players who teleported since the last tick (exit-via-teleport).
     teleported: HashSet<u128>,
     /// Players in `/god` mode (damage to them is cancelled).
@@ -173,6 +176,7 @@ impl Default for State {
             commands: Vec::new(),
             tells: Vec::new(),
             explosives: HashMap::new(),
+            primed_tnt: HashMap::new(),
             teleported: HashSet::new(),
             god: HashSet::new(),
             pending_auto: HashSet::new(),
@@ -2874,6 +2878,14 @@ impl Hooks for Mod {
         // TODO(arismoko-api: explosion_source): the source entity is not given, so the nearest
         // tracked explosive within 3 blocks names the blast.
         let mut best: Option<(f64, String)> = None;
+        let mut consider = |pos: [f64; 3], kind: &String| {
+            let d = (0..3)
+                .map(|i| (pos[i] - event.center[i]).powi(2))
+                .sum::<f64>();
+            if d <= 9.0 && best.as_ref().is_none_or(|(b, _)| d < *b) {
+                best = Some((d, kind.clone()));
+            }
+        };
         for (id, (kind, dim)) in &st.explosives {
             if dim != event.dimension {
                 continue;
@@ -2881,11 +2893,27 @@ impl Hooks for Mod {
             let Some(pos) = host.entity(*id).and_then(|e| e.position(&*host)) else {
                 continue;
             };
-            let d = (0..3)
-                .map(|i| (pos[i] - event.center[i]).powi(2))
-                .sum::<f64>();
-            if d <= 9.0 && best.as_ref().is_none_or(|(b, _)| d < *b) {
-                best = Some((d, kind.clone()));
+            consider(pos, kind);
+        }
+        // Primed TNT: the ones whose position is within 3 blocks of the centre have a box that meets the centre
+        // grown by 3.5 on every side, so the box query finds every one the full walk would, and each answer is
+        // read the same way (its position, the same 3-block test), so the blast is named as before.
+        if !st.primed_tnt.is_empty()
+            && let Some(level) = host.level(event.dimension)
+        {
+            let lo = event.center.map(|c| c - 3.5);
+            let hi = event.center.map(|c| c + 3.5);
+            for near in level.entities_in(&*host, lo, hi).unwrap_or_default() {
+                let Some((kind, dim)) = st.primed_tnt.get(&near.id()) else {
+                    continue;
+                };
+                if dim != event.dimension {
+                    continue;
+                }
+                let Some(pos) = near.position(&*host) else {
+                    continue;
+                };
+                consider(pos, kind);
             }
         }
         let blast = Blast::from_kind(best.as_ref().map(|(_, k)| k.as_str()));
@@ -3662,10 +3690,12 @@ impl Hooks for Mod {
                 | "breeze_wind_charge"
                 | "wind_charge"
         ) {
-            st.explosives.insert(
-                event.entity,
-                (event.kind.to_owned(), event.dimension.to_owned()),
-            );
+            let tracked = (event.kind.to_owned(), event.dimension.to_owned());
+            if k == "tnt" {
+                st.primed_tnt.insert(event.entity, tracked);
+            } else {
+                st.explosives.insert(event.entity, tracked);
+            }
         }
         if event.loaded_from_disk {
             return Flow::Continue;
@@ -3678,6 +3708,7 @@ impl Hooks for Mod {
             Flow::Continue
         } else {
             st.explosives.remove(&event.entity);
+            st.primed_tnt.remove(&event.entity);
             Flow::Cancel
         }
     }
@@ -3687,7 +3718,9 @@ impl Hooks for Mod {
         _host: &mut dyn ServerHost,
         event: &mut EntityLeaveLevelEvent<'_>,
     ) {
-        lock(&self.st).explosives.remove(&event.entity);
+        let mut st = lock(&self.st);
+        st.explosives.remove(&event.entity);
+        st.primed_tnt.remove(&event.entity);
     }
 
     // -- players ---------------------------------------------------------------------------
