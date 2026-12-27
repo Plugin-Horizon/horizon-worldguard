@@ -3150,7 +3150,7 @@ impl Hooks for Mod {
     /// `player-damage.disable-death-messages`: nothing is said when a player dies.
     fn player_death_message(&self, host: &mut dyn ServerHost, event: &mut PlayerDeathMessageEvent<'_>) {
         let dimension = host
-            .player(event.player)
+            .player(event.player.uuid())
             .and_then(|p| p.level(&*host))
             .map(|l| l.dimension_id().to_string())
             .unwrap_or_else(|| OVERWORLD.to_owned());
