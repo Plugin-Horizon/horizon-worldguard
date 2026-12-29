@@ -210,9 +210,18 @@ impl<'w> Query<'w> {
     /// `queryAllValues`: the values of `name` from the deciding priority tier (`accept_one`: the
     /// first only). `name` is a built-in flag or an unknown one (no default, no special rules).
     pub fn all_values_of(&self, p: BlockPos, name: &str, actor: &Actor<'_>, accept_one: bool) -> Vec<FlagValue> {
+        self.all_values_in(&self.applicable(p), name, actor, accept_one)
+    }
+
+    fn all_values_in(
+        &self,
+        list: &[&'w Region],
+        name: &str,
+        actor: &Actor<'_>,
+        accept_one: bool,
+    ) -> Vec<FlagValue> {
         let def = flags::lookup_exact(name);
         let is_build = name == "build";
-        let list = self.applicable(p);
         let mut min_priority = NO_PRIORITY;
         let mut considered: Vec<FlagValue> = Vec::new();
         let mut ignored: HashSet<&str> = HashSet::new();
@@ -243,7 +252,7 @@ impl<'w> Query<'w> {
             }
         }
         if is_build && considered.is_empty() {
-            match self.membership(&list, actor) {
+            match self.membership(list, actor) {
                 Membership::Fail => return Vec::new(),
                 Membership::Success => return vec![FlagValue::State(true)],
                 Membership::NoRegions => {}
@@ -303,9 +312,16 @@ impl<'w> Query<'w> {
 
     /// `queryState` over several flags: deny beats allow, stops at the first deny.
     pub fn query_state(&self, p: BlockPos, names: &[&str], actor: &Actor<'_>) -> Option<St> {
+        if names.is_empty() {
+            return None;
+        }
+        self.query_state_in(&self.applicable(p), names, actor)
+    }
+
+    fn query_state_in(&self, list: &[&'w Region], names: &[&str], actor: &Actor<'_>) -> Option<St> {
         let mut value: Option<St> = None;
         for n in names {
-            let vals = self.all_values_of(p, n, actor, false);
+            let vals = self.all_values_in(list, n, actor, false);
             let states: Vec<Option<St>> = vals
                 .iter()
                 .map(|v| v.as_state().map(|b| if b { St::Allow } else { St::Deny }))
@@ -351,14 +367,16 @@ impl<'w> Query<'w> {
 
     /// `testBuild`: whether `actor` may do something protected by the flags `specific` at `p`.
     pub fn can_build(&self, p: BlockPos, actor: &Actor<'_>, specific: &[&str]) -> Verdict {
+        let list = self.applicable(p);
+        let build = self.query_state_in(&list, &["build"], actor);
         let allowed = if specific.is_empty() {
-            self.test_state(p, &["build"], actor)
+            build == Some(St::Allow)
         } else {
-            let build = match self.query_state(p, &["build"], actor) {
+            let build = match build {
                 Some(St::Deny) => None,
                 other => other,
             };
-            let flags = self.query_state(p, specific, actor);
+            let flags = self.query_state_in(&list, specific, actor);
             combine(&[build, flags]) == Some(St::Allow)
         };
         if allowed { Verdict::Allow } else { Verdict::Deny }
@@ -436,6 +454,42 @@ mod tests {
         y.set_flag("pvp", Some(FlagValue::State(false)));
         let w = world(vec![x, y]);
         assert_eq!(Query::new(&w).state(p, "pvp", &Actor::Nobody), Some(false));
+    }
+
+    #[test]
+    fn build_queries_resolve_each_flag_and_see_region_changes() {
+        let mut district = cub("district", [-16, 0, -16], [15, 20, 15], 0);
+        for flag in ["build", "block-break", "tnt"] {
+            district.set_flag(flag, Some(FlagValue::State(false)));
+        }
+        let mut claim = cub("claim", [-8, 0, -8], [-2, 10, -2], 1);
+        claim.parent = Some("district".into());
+        claim.set_flag("block-break", Some(FlagValue::State(true)));
+        let mut w = world(vec![district, claim]);
+
+        let p = BlockPos::new(-2, 10, -3);
+        let actor = Actor::Nobody;
+        let both = ["block-break", "tnt"];
+        let q = Query::new(&w);
+        assert_eq!(q.query_state(p, &[], &actor), None);
+        assert_eq!(q.can_build(p, &actor, &[]), Verdict::Deny);
+        assert_eq!(q.can_build(p, &actor, &["block-break"]), Verdict::Allow);
+        for flags in [both, ["tnt", "block-break"]] {
+            assert_eq!(q.query_state(p, &flags, &actor), Some(St::Deny));
+            assert_eq!(q.can_build(p, &actor, &flags), Verdict::Deny);
+        }
+        for outside in [BlockPos::new(-1, 10, -3), BlockPos::new(-2, 11, -3)] {
+            assert_eq!(q.can_build(outside, &actor, &["block-break"]), Verdict::Deny);
+        }
+
+        w.get_mut("district")
+            .unwrap()
+            .set_flag("tnt", Some(FlagValue::State(true)));
+        assert_eq!(Query::new(&w).can_build(p, &actor, &both), Verdict::Allow);
+
+        w.remove("claim", super::super::store::RemoveMode::Refuse)
+            .unwrap();
+        assert_eq!(Query::new(&w).can_build(p, &actor, &both), Verdict::Deny);
     }
 
     #[test]
